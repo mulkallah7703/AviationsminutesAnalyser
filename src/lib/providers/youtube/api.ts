@@ -16,6 +16,8 @@ export type YouTubeAccount = {
   hiddenSubscriberCount: boolean;
   viewCount: number | null;
   videoCount: number | null;
+  /** Channel `snippet.publishedAt`, when YouTube returns it. */
+  publishedAt: string | null;
   videos: YouTubeVideo[];
 };
 
@@ -125,6 +127,7 @@ export async function fetchYouTubeAccount(
     hiddenSubscriberCount: hidden,
     viewCount: parseCount(statistics?.viewCount),
     videoCount: parseCount(statistics?.videoCount),
+    publishedAt: typeof snippet?.publishedAt === "string" && snippet.publishedAt ? snippet.publishedAt : null,
     videos: [],
   };
 

@@ -24,6 +24,17 @@ export function formatUtcDay(day: string): string {
   }).format(date);
 }
 
+export function formatUpdated(ms: number): string {
+  if (!Number.isFinite(ms)) return "";
+  return new Intl.DateTimeFormat("ar-EG", {
+    day: "numeric",
+    month: "long",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  }).format(new Date(ms));
+}
+
 export function formatPublished(iso: string, now = Date.now()): string {
   const date = new Date(iso);
   const time = date.getTime();

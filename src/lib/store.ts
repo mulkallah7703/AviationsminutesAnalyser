@@ -154,6 +154,11 @@ export function saveTokens(userId: string, platform: string, tokens: TokenSet): 
     .run(userId, platform, payload, Date.now());
 }
 
+export function listStoredTokens(): { userId: string; platform: string }[] {
+  const rows = getDb().prepare("SELECT user_id, platform FROM tokens").all() as { user_id: string; platform: string }[];
+  return rows.map((row) => ({ userId: row.user_id, platform: row.platform }));
+}
+
 export function deleteTokens(userId: string, platform: string): void {
   getDb().prepare("DELETE FROM tokens WHERE user_id = ? AND platform = ?").run(userId, platform);
 }

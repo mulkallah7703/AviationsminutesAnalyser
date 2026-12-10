@@ -12,14 +12,29 @@ import {
   type InstagramMediaInsights,
 } from "@/lib/providers/instagram/api";
 import { followerReadout, publishDay, type FollowerReadout, type FollowerSnapshot } from "@/lib/providers/tiktok/analytics";
-import { periodRange, type AnalyticsPeriod, type PeriodRange } from "@/lib/providers/youtube/analytics";
+import {
+  bucketByMonth,
+  chartGranularity,
+  periodRange,
+  type AnalyticsPeriod,
+  type ChartGranularity,
+  type Coverage,
+  type PeriodRange,
+} from "@/lib/providers/youtube/analytics";
 
 const DAY_SEC = 24 * 60 * 60;
 
 /** Meta rejects account insight ranges longer than 30 days, so each request covers at most 29 days. */
 export const INSIGHTS_CHUNK_DAYS = 29;
+/**
+ * Instagram user insights are available for the last two years. Older `since` values are rejected.
+ * There is no account-creation field on the professional account.
+ */
+export const INSTAGRAM_INSIGHTS_LOOKBACK_DAYS = 730;
 export const MEDIA_PAGE_SIZE = 50;
 export const MEDIA_PAGE_CAP = 10;
+/** Safety stop while paging the media edge for «منذ الإنشاء». */
+export const MEDIA_LIFETIME_PAGE_CAP = 40;
 /** Per-post insight requests are one call each, so only the newest posts in the period are read. */
 export const MEDIA_INSIGHTS_CAP = 60;
 
@@ -46,6 +61,9 @@ export type AccountInsightsFetch = {
   follows: { gained: number; lost: number } | null;
   followsIssue: InsightIssue | null;
   chunks: number;
+  /** First window Meta actually accepted, as YYYY-MM-DD. */
+  coveredStart: string | null;
+  lookbackLimited: boolean;
 };
 
 export type InstagramPostStat = InstagramMedia & { insights: InstagramMediaInsights | null };
@@ -54,6 +72,8 @@ export type MediaFetch = {
   posts: InstagramPostStat[];
   incomplete: boolean;
   insightsIssue: InsightIssue | null;
+  span?: "year" | "lifetime";
+  oldest?: string | null;
 };
 
 export type TotalSource = "account" | "posts";
@@ -93,10 +113,31 @@ export type InstagramPeriodSummary = {
   postCount: number;
   notices: InstagramNotice[];
   chunked: boolean;
+  coverage: Coverage | null;
+  granularity: ChartGranularity;
+  fetchedAt: number | null;
 };
 
 export function utcDay(date: Date): string {
   return date.toISOString().slice(0, 10);
+}
+
+export function instagramInsightsStart(now: Date): string {
+  const end = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  end.setUTCDate(end.getUTCDate() - INSTAGRAM_INSIGHTS_LOOKBACK_DAYS);
+  return end.toISOString().slice(0, 10);
+}
+
+export function isInsightLookbackError(error: unknown): boolean {
+  if (!(error instanceof InstagramApiError)) return false;
+  const lower = error.message.toLowerCase();
+  return (
+    lower.includes("since") ||
+    lower.includes("until") ||
+    lower.includes("time range") ||
+    lower.includes("last 2 years") ||
+    lower.includes("only available for the last")
+  );
 }
 
 /** Unix-second windows covering the range, newest data included up to `now`. */
@@ -132,6 +173,7 @@ export function classifyInsightError(error: unknown): InsightIssue {
 }
 
 function rethrowIfFatal(error: unknown): void {
+  if (isInsightLookbackError(error)) throw error;
   if (error instanceof InstagramApiError && (error.tokenInvalid || error.rateLimited)) throw error;
   if (!(error instanceof InstagramApiError)) throw error;
 }
@@ -211,12 +253,16 @@ export async function fetchAccountInsights(input: {
     follows: { gained: 0, lost: 0 },
     followsIssue: null,
     chunks: windows.length,
+    coveredStart: null,
+    lookbackLimited: false,
   };
   const path = `${input.igUserId}/insights`;
   let active: AccountMetric[] = [...ACCOUNT_METRICS];
 
   for (const window of windows) {
     const range = { since: String(window.since), until: String(window.until) };
+    const windowDay = new Date(window.since * 1000).toISOString().slice(0, 10);
+    try {
     if (active.length > 0) {
       try {
         const { body } = await graphGet(
@@ -288,6 +334,11 @@ export async function fetchAccountInsights(input: {
         result.followsIssue = issue === "unsupported" ? "small_account" : issue;
       }
     }
+    if (!result.coveredStart || windowDay < result.coveredStart) result.coveredStart = windowDay;
+    } catch (error) {
+      if (!isInsightLookbackError(error)) throw error;
+      result.lookbackLimited = true;
+    }
   }
 
   for (const metric of Object.keys(result.failed) as AccountMetric[]) delete result.totals[metric];
@@ -306,28 +357,30 @@ function addTotals(result: AccountInsightsFetch, values: Map<string, number>): v
   }
 }
 
-export async function collectYearMedia(input: {
+export async function collectMedia(input: {
   ctx: GraphContext;
-  now: Date;
+  cutoff: string | null;
+  pageCap: number;
+  span: "year" | "lifetime";
   fetchImpl?: typeof fetch;
 }): Promise<MediaFetch> {
   const fetchImpl = input.fetchImpl ?? fetch;
-  const cutoff = periodRange("year", input.now).startDate;
   const posts: InstagramPostStat[] = [];
   const seen = new Set<string>();
   let next: string | null = null;
   let incomplete = true;
-  for (let page = 0; page < MEDIA_PAGE_CAP; page += 1) {
+  for (let page = 0; page < input.pageCap; page += 1) {
     const result = await fetchMediaPage(input.ctx, { next, limit: MEDIA_PAGE_SIZE, fetchImpl });
-    let oldest: string | null = null;
+    let oldestOnPage: string | null = null;
     for (const media of result.media) {
       if (seen.has(media.id)) continue;
       seen.add(media.id);
       const day = publishDay(media.timestamp);
-      if (day && (oldest === null || day < oldest)) oldest = day;
-      if (!day || day >= cutoff) posts.push({ ...media, insights: null });
+      if (day && (oldestOnPage === null || day < oldestOnPage)) oldestOnPage = day;
+      if (!input.cutoff || !day || day >= input.cutoff) posts.push({ ...media, insights: null });
     }
-    if (!result.next || (oldest !== null && oldest < cutoff)) {
+    const passedCutoff = input.cutoff !== null && oldestOnPage !== null && oldestOnPage < input.cutoff;
+    if (!result.next || passedCutoff) {
       incomplete = false;
       break;
     }
@@ -348,7 +401,31 @@ export async function collectYearMedia(input: {
       }
     }
   }
-  return { posts, incomplete, insightsIssue };
+  return { posts, incomplete, insightsIssue, span: input.span, oldest: oldestMediaDay(posts) };
+}
+
+export async function collectYearMedia(input: {
+  ctx: GraphContext;
+  now: Date;
+  fetchImpl?: typeof fetch;
+}): Promise<MediaFetch> {
+  return collectMedia({
+    ctx: input.ctx,
+    cutoff: periodRange("year", input.now).startDate,
+    pageCap: MEDIA_PAGE_CAP,
+    span: "year",
+    fetchImpl: input.fetchImpl,
+  });
+}
+
+function oldestMediaDay(posts: { timestamp: string | null }[]): string | null {
+  let oldest: string | null = null;
+  for (const post of posts) {
+    const day = publishDay(post.timestamp);
+    if (!day) continue;
+    if (!oldest || day < oldest) oldest = day;
+  }
+  return oldest;
 }
 
 export function buildInstagramPeriodSummary(input: {
@@ -359,8 +436,14 @@ export function buildInstagramPeriodSummary(input: {
   media: MediaFetch;
   currentFollowers: number | null;
   snapshots: FollowerSnapshot[];
+  fetchedAt?: number | null;
 }): InstagramPeriodSummary {
-  const range = periodRange(input.period, input.now);
+  const oldestPost = input.media.oldest ?? oldestMediaDay(input.media.posts);
+  const insightStart = input.account?.coveredStart ?? null;
+  const range =
+    input.period === "lifetime"
+      ? periodRange("lifetime", input.now, earlierDay(oldestPost, insightStart) ?? utcDay(input.now))
+      : periodRange(input.period, input.now);
   const posts = input.media.posts
     .filter((post) => {
       const day = publishDay(post.timestamp);
@@ -400,7 +483,7 @@ export function buildInstagramPeriodSummary(input: {
     viewsByDay.set(day, (viewsByDay.get(day) ?? 0) + (post.insights?.views ?? 0));
   }
   const hasReach = Boolean(input.account?.reachDaily && input.account.reachDaily.length > 0);
-  const days: InstagramChartDay[] =
+  const daily: InstagramChartDay[] =
     hasReach || viewsByDay.size > 0
       ? eachDay(range).map((day) => ({
           day,
@@ -408,6 +491,8 @@ export function buildInstagramPeriodSummary(input: {
           views: viewsByDay.get(day) ?? 0,
         }))
       : [];
+  const granularity = chartGranularity(input.period);
+  const days = granularity === "month" ? bucketByMonth(daily, ["reach", "views"]) : daily;
 
   return {
     range,
@@ -423,7 +508,34 @@ export function buildInstagramPeriodSummary(input: {
     postCount: posts.length,
     notices: buildNotices(input, posts.length),
     chunked: (input.account?.chunks ?? 0) > 1,
+    coverage: input.period === "lifetime" ? instagramLifetimeCoverage(input.account, oldestPost, input.media.incomplete) : null,
+    granularity,
+    fetchedAt: input.fetchedAt ?? null,
   };
+}
+
+function earlierDay(a: string | null, b: string | null): string | null {
+  if (a && b) return a < b ? a : b;
+  return a ?? b;
+}
+
+function instagramLifetimeCoverage(
+  account: AccountInsightsFetch | null,
+  oldestPost: string | null,
+  mediaIncomplete: boolean,
+): Coverage {
+  const earliest = earlierDay(account?.coveredStart ?? null, oldestPost);
+  const parts = ["Instagram لا يعيد تاريخ إنشاء الحساب."];
+  if (account?.coveredStart) {
+    parts.push(
+      `إحصاءات الحساب من Meta تغطي منذ ${account.coveredStart} (حد النظر للخلف سنتان، وكل طلب نافذة لا تتجاوز ٢٩ يوماً).`,
+    );
+  } else if (account?.lookbackLimited) {
+    parts.push("Meta رفضت نوافذ الإحصاءات الأقدم من الحد المسموح.");
+  }
+  if (oldestPost) parts.push(`أقدم منشور تم جلبه هو ${oldestPost}.`);
+  if (mediaIncomplete) parts.push("قائمة المنشورات أطول من حد الصفحات، فقد تكون هناك منشورات أقدم.");
+  return { earliest, textAr: parts.join(" ") };
 }
 
 function buildNotices(
@@ -471,7 +583,7 @@ function buildNotices(
           : "Meta لا تعيد المتابعين الجدد للحسابات التي لديها أقل من ١٠٠ متابع. يُعرض صافي التغيّر من لقطات يومية يحفظها التطبيق.",
     });
   }
-  if (input.media.incomplete) {
+  if (input.media.incomplete && input.media.span !== "lifetime") {
     notices.push({ code: "media_incomplete", textAr: "المنشورات خلال السنة أكثر مما يُجلب دفعة واحدة، فمجاميع المنشورات تغطي الأحدث فقط." });
   }
   if (postCount > MEDIA_INSIGHTS_CAP) {
@@ -495,8 +607,11 @@ function eachDay(range: PeriodRange): string[] {
 }
 
 export function previewInstagramSummary(now: Date, period: AnalyticsPeriod): InstagramPeriodSummary {
-  const year = periodRange("year", now);
-  const days = eachDay(year);
+  const span =
+    period === "lifetime"
+      ? { startDate: instagramInsightsStart(now), endDate: utcDay(now) }
+      : periodRange("year", now);
+  const days = eachDay(span);
   const current = 4820;
   const snapshots: FollowerSnapshot[] = days.map((day, index) => ({ day, followers: current - (days.length - 1 - index) * 3 }));
   const posts: InstagramPostStat[] = days
@@ -521,7 +636,7 @@ export function previewInstagramSummary(now: Date, period: AnalyticsPeriod): Ins
         totalInteractions: 50 + (index % 7) * 10,
       },
     }));
-  const range = periodRange(period, now);
+  const range = period === "lifetime" ? span : periodRange(period, now);
   const inRange = days.filter((day) => day >= range.startDate && day <= range.endDate);
   const account: AccountInsightsFetch = {
     totals: {
@@ -540,13 +655,22 @@ export function previewInstagramSummary(now: Date, period: AnalyticsPeriod): Ins
     follows: { gained: inRange.length * 4, lost: inRange.length },
     followsIssue: null,
     chunks: Math.ceil(inRange.length / INSIGHTS_CHUNK_DAYS),
+    coveredStart: range.startDate,
+    lookbackLimited: period === "lifetime",
   };
-  return buildInstagramPeriodSummary({
+  const summary = buildInstagramPeriodSummary({
     period,
     now,
     account,
-    media: { posts, incomplete: false, insightsIssue: null },
+    media: { posts, incomplete: false, insightsIssue: null, span: period === "lifetime" ? "lifetime" : "year" },
     currentFollowers: current,
     snapshots,
   });
+  if (period === "lifetime" && summary.coverage) {
+    summary.coverage = {
+      earliest: range.startDate,
+      textAr: `معاينة فقط. أقدم تاريخ في العيّنة هو ${range.startDate}. Instagram لا يعيد تاريخ إنشاء الحساب، وإحصاءات الحساب محدودة بسنتين.`,
+    };
+  }
+  return summary;
 }

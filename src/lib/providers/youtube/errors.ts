@@ -168,6 +168,13 @@ export function explainYouTubeCode(
         bodyAr:
           "الرمز المحفوظ لا يتضمن صلاحية القراءة. اقطع الاتصال، ثم اربطه من جديد ووافق على صلاحية youtube.readonly.",
       };
+    case "channel_created_unknown":
+      return {
+        code,
+        titleAr: "تاريخ إنشاء القناة غير معروف",
+        bodyAr:
+          "لم يُرجع YouTube حقل snippet.publishedAt للقناة، و«منذ الإنشاء» يعتمد على هذا التاريخ كبداية لتقرير YouTube Analytics. حدّث الصفحة، وإذا استمر الغياب فاختر شهراً أو سنة.",
+      };
     case "noChannel":
       return {
         code,

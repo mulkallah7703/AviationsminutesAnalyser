@@ -1,9 +1,21 @@
 import { fetchXTweetPage, type XPost } from "@/lib/providers/x/api";
 import { followerReadout, type FollowerReadout, type FollowerSnapshot } from "@/lib/providers/tiktok/analytics";
-import { periodRange, type AnalyticsPeriod, type PeriodRange } from "@/lib/providers/youtube/analytics";
+import {
+  bucketByMonth,
+  chartGranularity,
+  fillMonths,
+  isoToUtcDay,
+  periodRange,
+  type AnalyticsPeriod,
+  type ChartGranularity,
+  type Coverage,
+  type PeriodRange,
+} from "@/lib/providers/youtube/analytics";
 
 export const X_TWEET_PAGE_SIZE = 100;
 export const X_TWEET_PAGE_CAP = 10;
+/** User timeline returns at most 3,200 posts. 32 pages × 100 is that ceiling. */
+export const X_TIMELINE_PAGE_CAP = 32;
 
 export type XPostStat = {
   id: string;
@@ -41,11 +53,16 @@ export type XPeriodSummary = {
   incomplete: boolean;
   rateLimited: boolean;
   posts: XPostStat[];
+  coverage: Coverage | null;
+  granularity: ChartGranularity;
+  fetchedAt: number | null;
 };
 
 export type YearPostFetch = {
   posts: XPostStat[];
   incomplete: boolean;
+  span?: "year" | "lifetime";
+  oldest?: string | null;
 };
 
 export function utcDayStamp(date: Date): string {
@@ -108,39 +125,86 @@ export function buildXPeriodSummary(input: {
   currentFollowers: number | null;
   incomplete?: boolean;
   rateLimited?: boolean;
+  oldest?: string | null;
+  accountCreatedAt?: string | null;
+  fetchedAt?: number | null;
 }): XPeriodSummary {
-  const range = periodRange(input.period, input.now);
+  const oldest = input.oldest ?? oldestPostDay(input.posts);
+  const createdDay = isoToUtcDay(input.accountCreatedAt);
+  const range =
+    input.period === "lifetime"
+      ? periodRange("lifetime", input.now, oldest ?? createdDay)
+      : periodRange(input.period, input.now);
   const { totals, days } = aggregatePosts(input.posts, range);
+  const granularity = chartGranularity(input.period);
+  const chartDays =
+    granularity === "month"
+      ? fillMonths(bucketByMonth(days, ["views", "likes"]), range.startDate, range.endDate, (month) => ({
+          day: month,
+          views: 0,
+          likes: 0,
+        }))
+      : days;
+  const incomplete =
+    input.period === "lifetime"
+      ? input.incomplete === true
+      : input.incomplete === true && (!oldest || oldest > range.startDate);
   return {
     range,
     totals,
-    days,
+    days: chartDays,
     followers: followerReadout(input.snapshots, range),
     currentFollowers: input.currentFollowers,
-    incomplete: input.incomplete === true,
+    incomplete,
     rateLimited: input.rateLimited === true,
     posts: input.posts,
+    coverage:
+      input.period === "lifetime"
+        ? { earliest: oldest, textAr: xLifetimeNote(createdDay, oldest, input.incomplete === true) }
+        : null,
+    granularity,
+    fetchedAt: input.fetchedAt ?? null,
   };
+}
+
+function xLifetimeNote(createdDay: string | null, oldest: string | null, incomplete: boolean): string {
+  const parts = [
+    createdDay ? `تاريخ إنشاء الحساب في X هو ${createdDay}.` : "X لم يعد تاريخ إنشاء الحساب.",
+    "واجهة المنشورات تعيد أحدث ٣٢٠٠ منشوراً كحد أقصى.",
+  ];
+  if (oldest) parts.push(`أقدم منشور مغطى هو ${oldest}.`);
+  if (incomplete) parts.push("بقي مزيد من المنشورات بعد هذا الحد، فلم تُحسب.");
+  return parts.join(" ");
+}
+
+export function oldestPostDay(posts: XPostStat[]): string | null {
+  let oldest: string | null = null;
+  for (const post of posts) {
+    const day = publishDay(post.createdAt);
+    if (!day) continue;
+    if (!oldest || day < oldest) oldest = day;
+  }
+  return oldest;
 }
 
 export function yearStartTime(now: Date): string {
   return `${periodRange("year", now).startDate}T00:00:00Z`;
 }
 
-export async function collectYearPosts(input: {
+export async function collectPosts(input: {
   accessToken: string;
   userId: string;
+  startTime?: string;
+  pageCap: number;
+  span: "year" | "lifetime";
   fetchImpl?: typeof fetch;
-  now?: Date;
 }): Promise<YearPostFetch> {
-  const now = input.now ?? new Date();
-  const startTime = yearStartTime(now);
   const posts: XPostStat[] = [];
   const seen = new Set<string>();
   let paginationToken: string | undefined;
-  for (let page = 0; page < X_TWEET_PAGE_CAP; page += 1) {
+  for (let page = 0; page < input.pageCap; page += 1) {
     const result = await fetchXTweetPage(input.accessToken, input.userId, {
-      startTime,
+      startTime: input.startTime,
       paginationToken,
       maxResults: X_TWEET_PAGE_SIZE,
       fetchImpl: input.fetchImpl,
@@ -150,14 +214,38 @@ export async function collectYearPosts(input: {
       seen.add(tweet.id);
       posts.push(toPostStat(tweet));
     }
-    if (!result.nextToken) return { posts, incomplete: false };
+    if (!result.nextToken) return { posts, incomplete: false, span: input.span, oldest: oldestPostDay(posts) };
     paginationToken = result.nextToken;
   }
-  return { posts, incomplete: true };
+  return { posts, incomplete: true, span: input.span, oldest: oldestPostDay(posts) };
 }
 
-export function previewXSeries(now: Date): { posts: XPostStat[]; snapshots: FollowerSnapshot[] } {
-  const year = periodRange("year", now);
+export async function collectYearPosts(input: {
+  accessToken: string;
+  userId: string;
+  fetchImpl?: typeof fetch;
+  now?: Date;
+}): Promise<YearPostFetch> {
+  const now = input.now ?? new Date();
+  return collectPosts({
+    accessToken: input.accessToken,
+    userId: input.userId,
+    startTime: yearStartTime(now),
+    pageCap: X_TWEET_PAGE_CAP,
+    span: "year",
+    fetchImpl: input.fetchImpl,
+  });
+}
+
+export function previewXSeries(now: Date, period: AnalyticsPeriod = "year"): { posts: XPostStat[]; snapshots: FollowerSnapshot[] } {
+  const year =
+    period === "lifetime"
+      ? periodRange(
+          "lifetime",
+          now,
+          new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 36, now.getUTCDate())).toISOString().slice(0, 10),
+        )
+      : periodRange("year", now);
   const days = eachUtcDay(year);
   const current = 4820;
   const posts: XPostStat[] = [];
@@ -181,15 +269,23 @@ export function previewXSeries(now: Date): { posts: XPostStat[]; snapshots: Foll
 }
 
 export function previewXSummary(now: Date, period: AnalyticsPeriod): XPeriodSummary {
-  const series = previewXSeries(now);
+  const series = previewXSeries(now, period);
   const current = series.snapshots[series.snapshots.length - 1]?.followers ?? null;
-  return buildXPeriodSummary({
+  const summary = buildXPeriodSummary({
     posts: series.posts,
     snapshots: series.snapshots,
     period,
     now,
     currentFollowers: current,
+    accountCreatedAt: period === "lifetime" ? series.snapshots[0]?.day : null,
   });
+  if (period === "lifetime" && summary.coverage) {
+    summary.coverage = {
+      earliest: summary.range.startDate,
+      textAr: `معاينة فقط. أقدم تاريخ في العيّنة هو ${summary.range.startDate}. واجهة X الحقيقية تعيد أحدث ٣٢٠٠ منشوراً كحد أقصى.`,
+    };
+  }
+  return summary;
 }
 
 export function recentPosts(posts: XPostStat[], limit = 8): XPost[] {

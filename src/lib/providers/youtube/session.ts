@@ -5,15 +5,26 @@ import {
   type AnalyticsDay,
   type AnalyticsPeriod,
   type AnalyticsSummary,
+  type ChartGranularity,
+  type Coverage,
   type PeriodRange,
 } from "@/lib/providers/youtube/analytics";
 import { fetchYouTubeAccount, YouTubeApiError, type YouTubeAccount } from "@/lib/providers/youtube/api";
+import { readYouTubeAnalyticsCache, writeYouTubeAnalyticsCache } from "@/lib/providers/youtube/cache";
 import { ensureFreshToken, OAuthError, refreshAccessToken } from "@/lib/providers/youtube/oauth";
 import type { UserFacingError } from "@/lib/providers/types";
 import { explainYouTubeError } from "@/lib/providers/youtube/errors";
 
 export type YouTubeAnalyticsResult =
-  | { status: "ok"; range: PeriodRange; days: AnalyticsDay[]; summary: AnalyticsSummary }
+  | {
+      status: "ok";
+      range: PeriodRange;
+      days: AnalyticsDay[];
+      summary: AnalyticsSummary;
+      coverage: Coverage | null;
+      granularity: ChartGranularity;
+      fetchedAt: number;
+    }
   | { status: "needs_scope" }
   | { status: "error"; error: UserFacingError };
 
@@ -61,6 +72,8 @@ export async function loadYouTubeAccount(options: {
 export async function loadYouTubeAnalytics(options: {
   userId: string;
   period: AnalyticsPeriod;
+  publishedAt?: string | null;
+  bypassCache?: boolean;
   fetchImpl?: typeof fetch;
   now?: number;
 }): Promise<YouTubeAnalyticsResult> {
@@ -76,16 +89,18 @@ export async function loadYouTubeAnalytics(options: {
   }
   if (!hasAnalyticsScope(stored.scope)) return { status: "needs_scope" };
 
+  if (!options.bypassCache) {
+    const cached = readYouTubeAnalyticsCache(options.userId, options.period, now);
+    if (cached && cacheMatchesChannel(cached.value, options.period, options.publishedAt)) {
+      return { status: "ok", ...cached.value, fetchedAt: cached.fetchedAt };
+    }
+  }
+
   try {
     const fresh = await ensureFreshToken({ credentials, tokens: stored, fetchImpl, now });
     if (fresh.refreshed) saveTokens(options.userId, "youtube", fresh.tokens);
-    const report = await fetchYouTubeAnalytics({
-      accessToken: fresh.tokens.accessToken,
-      period: options.period,
-      fetchImpl,
-      now: new Date(now),
-    });
-    return { status: "ok", ...report };
+    const report = await fetchReport(fresh.tokens.accessToken, options, fetchImpl, now);
+    return report;
   } catch (error) {
     if (
       error instanceof YouTubeApiError &&
@@ -96,17 +111,38 @@ export async function loadYouTubeAnalytics(options: {
         const refreshed = await refreshAccessToken({ credentials, tokens: stored, fetchImpl, now });
         saveTokens(options.userId, "youtube", refreshed);
         if (!hasAnalyticsScope(refreshed.scope)) return { status: "needs_scope" };
-        const report = await fetchYouTubeAnalytics({
-          accessToken: refreshed.accessToken,
-          period: options.period,
-          fetchImpl,
-          now: new Date(now),
-        });
-        return { status: "ok", ...report };
+        return await fetchReport(refreshed.accessToken, options, fetchImpl, now);
       } catch (retryError) {
         return { status: "error", error: explainYouTubeError(retryError) };
       }
     }
     return { status: "error", error: explainYouTubeError(error) };
   }
+}
+
+function cacheMatchesChannel(
+  cached: { coverage: Coverage | null },
+  period: AnalyticsPeriod,
+  publishedAt: string | null | undefined,
+): boolean {
+  if (period !== "lifetime" || !publishedAt) return true;
+  const day = publishedAt.slice(0, 10);
+  return !cached.coverage?.textAr || cached.coverage.textAr.includes(day);
+}
+
+async function fetchReport(
+  accessToken: string,
+  options: { userId: string; period: AnalyticsPeriod; publishedAt?: string | null },
+  fetchImpl: typeof fetch,
+  now: number,
+): Promise<YouTubeAnalyticsResult> {
+  const report = await fetchYouTubeAnalytics({
+    accessToken,
+    period: options.period,
+    publishedAt: options.publishedAt,
+    fetchImpl,
+    now: new Date(now),
+  });
+  writeYouTubeAnalyticsCache(options.userId, options.period, report, now);
+  return { status: "ok", ...report, fetchedAt: now };
 }

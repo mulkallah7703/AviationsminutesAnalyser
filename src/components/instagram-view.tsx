@@ -81,7 +81,7 @@ export function InstagramView({
         <Alert>
           <AlertTitle>معاينة ببيانات تجريبية</AlertTitle>
           <AlertDescription className="leading-7">
-            هذه الأرقام ليست من حساب مربوط. الفلاتر تعرض إحصاءات الحساب خلال شهر أو ٣ أشهر أو سنة، مع منشورات تجريبية.
+            هذه الأرقام ليست من حساب مربوط. الفلاتر تعرض إحصاءات الحساب خلال شهر أو ٣ أشهر أو سنة أو منذ الإنشاء، مع منشورات تجريبية.
           </AlertDescription>
         </Alert>
       ) : null}

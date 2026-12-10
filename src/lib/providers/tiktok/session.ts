@@ -4,11 +4,15 @@ import type { AnalyticsPeriod } from "@/lib/providers/youtube/analytics";
 import { fetchTikTokAccount, TikTokApiError, type TikTokAccount } from "@/lib/providers/tiktok/api";
 import {
   buildTikTokPeriodSummary,
-  collectYearVideoStats,
+  collectVideoStats,
+  TIKTOK_LIFETIME_PAGE_CAP,
+  TIKTOK_VIDEO_PAGE_CAP,
   utcDayStamp,
   type TikTokPeriodSummary,
+  type YearVideoFetch,
 } from "@/lib/providers/tiktok/analytics";
-import { listFollowerSnapshots, readVideoCache, recordFollowerSnapshot, writeVideoCache } from "@/lib/providers/tiktok/cache";
+import { listFollowerSnapshots, readVideoCacheEntry, recordFollowerSnapshot, writeVideoCache } from "@/lib/providers/tiktok/cache";
+import { periodRange } from "@/lib/providers/youtube/analytics";
 import { explainTikTokError } from "@/lib/providers/tiktok/errors";
 import { ensureFreshToken, OAuthError, refreshAccessToken } from "@/lib/providers/tiktok/oauth";
 
@@ -51,6 +55,7 @@ export async function loadTikTokPeriodSummary(options: {
   openId: string;
   followerCount: number | null;
   period: AnalyticsPeriod;
+  bypassCache?: boolean;
   fetchImpl?: typeof fetch;
   now?: Date;
 }): Promise<{ status: "ok"; summary: TikTokPeriodSummary } | { status: "error"; error: UserFacingError }> {
@@ -60,12 +65,14 @@ export async function loadTikTokPeriodSummary(options: {
     if (options.openId && typeof options.followerCount === "number") {
       recordFollowerSnapshot(options.userId, options.openId, utcDayStamp(now), options.followerCount);
     }
-    const cached = readVideoCache(options.userId, options.openId, now.getTime());
+    const cached = options.bypassCache ? null : readVideoCacheEntry(options.userId, options.openId, now.getTime());
+    const fresh = cached && cacheServes(cached.value, options.period) ? cached : null;
     const fetched =
-      cached ??
-      (await fetchYearVideos({
+      fresh?.value ??
+      (await fetchVideos({
         userId: options.userId,
         openId: options.openId,
+        period: options.period,
         fetchImpl,
         now,
       }));
@@ -78,6 +85,8 @@ export async function loadTikTokPeriodSummary(options: {
         now,
         currentFollowers: options.followerCount,
         incomplete: fetched.incomplete,
+        oldest: fetched.oldest,
+        fetchedAt: fresh?.fetchedAt ?? now.getTime(),
       }),
     };
   } catch (error) {
@@ -85,9 +94,15 @@ export async function loadTikTokPeriodSummary(options: {
   }
 }
 
-async function fetchYearVideos(options: {
+function cacheServes(cached: YearVideoFetch, period: AnalyticsPeriod): boolean {
+  if (period === "lifetime") return cached.span === "lifetime";
+  return true;
+}
+
+async function fetchVideos(options: {
   userId: string;
   openId: string;
+  period: AnalyticsPeriod;
   fetchImpl: typeof fetch;
   now: Date;
 }) {
@@ -103,11 +118,7 @@ async function fetchYearVideos(options: {
   });
   if (fresh.refreshed) saveTokens(options.userId, "tiktok", fresh.tokens);
   try {
-    const fetched = await collectYearVideoStats({
-      accessToken: fresh.tokens.accessToken,
-      fetchImpl: options.fetchImpl,
-      now: options.now,
-    });
+    const fetched = await collectForPeriod(fresh.tokens.accessToken, options);
     writeVideoCache(options.userId, options.openId, fetched, options.now.getTime());
     return fetched;
   } catch (error) {
@@ -124,14 +135,24 @@ async function fetchYearVideos(options: {
         now: options.now.getTime(),
       });
       saveTokens(options.userId, "tiktok", refreshed);
-      const fetched = await collectYearVideoStats({
-        accessToken: refreshed.accessToken,
-        fetchImpl: options.fetchImpl,
-        now: options.now,
-      });
+      const fetched = await collectForPeriod(refreshed.accessToken, options);
       writeVideoCache(options.userId, options.openId, fetched, options.now.getTime());
       return fetched;
     }
     throw error;
   }
+}
+
+function collectForPeriod(
+  accessToken: string,
+  options: { period: AnalyticsPeriod; fetchImpl: typeof fetch; now: Date },
+) {
+  const lifetime = options.period === "lifetime";
+  return collectVideoStats({
+    accessToken,
+    cutoff: lifetime ? null : periodRange("year", options.now).startDate,
+    pageCap: lifetime ? TIKTOK_LIFETIME_PAGE_CAP : TIKTOK_VIDEO_PAGE_CAP,
+    span: lifetime ? "lifetime" : "year",
+    fetchImpl: options.fetchImpl,
+  });
 }

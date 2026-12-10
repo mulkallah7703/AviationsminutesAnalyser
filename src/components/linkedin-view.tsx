@@ -3,7 +3,7 @@ import Link from "next/link";
 import { ConnectActions } from "@/components/connect-actions";
 import { DisconnectButton } from "@/components/disconnect-button";
 import { ErrorNotice } from "@/components/error-notice";
-import { LinkedInPreviewAnalytics } from "@/components/linkedin-analytics";
+import { LinkedInLivePeriod, LinkedInPreviewAnalytics } from "@/components/linkedin-analytics";
 import { RefreshButton } from "@/components/refresh-button";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { formatCount } from "@/lib/format";
@@ -125,6 +125,8 @@ export function LinkedInView({
               </div>
             </section>
           ) : null}
+
+          <LinkedInLivePeriod period={period} />
 
           <section className="space-y-3 rounded-2xl bg-card p-5 shadow-sm ring-1 ring-foreground/10">
             <h2 className="text-xl font-semibold">ما يعيده الربط الحالي</h2>

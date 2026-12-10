@@ -1,14 +1,27 @@
+import { decodeStoredJson, encodeStoredJson } from "@/lib/crypto/payload";
 import { getDb } from "@/lib/db";
+import { analyticsCacheTtlMs } from "@/lib/refresh/interval";
 import type { FollowerSnapshot } from "@/lib/providers/tiktok/analytics";
 import type { XPostStat, YearPostFetch } from "@/lib/providers/x/analytics";
-
-export const X_POST_CACHE_TTL_MS = 15 * 60 * 1000;
 
 type CacheRow = { payload: string; fetched_at: number };
 type SnapshotRow = { day: string; followers: number };
 
 export function readPostCache(userId: string, xUserId: string, nowMs: number): YearPostFetch | null {
-  return readPostCacheAt(userId, xUserId, nowMs, X_POST_CACHE_TTL_MS);
+  return readPostCacheEntry(userId, xUserId, nowMs)?.value ?? null;
+}
+
+export function readPostCacheEntry(
+  userId: string,
+  xUserId: string,
+  nowMs: number,
+): { value: YearPostFetch; fetchedAt: number } | null {
+  const value = readPostCacheAt(userId, xUserId, nowMs, analyticsCacheTtlMs());
+  if (!value) return null;
+  const row = getDb()
+    .prepare("SELECT fetched_at FROM x_post_cache WHERE user_id = ? AND x_user_id = ?")
+    .get(userId, xUserId) as { fetched_at: number } | undefined;
+  return { value, fetchedAt: row?.fetched_at ?? nowMs };
 }
 
 export function readPostCacheAt(
@@ -34,7 +47,7 @@ export function writePostCache(userId: string, xUserId: string, fetchResult: Yea
        VALUES (?, ?, ?, ?)
        ON CONFLICT(user_id, x_user_id) DO UPDATE SET payload = excluded.payload, fetched_at = excluded.fetched_at`,
     )
-    .run(userId, xUserId, JSON.stringify(fetchResult), nowMs);
+    .run(userId, xUserId, encodeStoredJson(fetchResult), nowMs);
 }
 
 export function recordFollowerSnapshot(userId: string, xUserId: string, day: string, followers: number): void {
@@ -61,7 +74,12 @@ export function listFollowerSnapshots(userId: string, xUserId: string): Follower
 
 function parseCache(payload: string): YearPostFetch | null {
   try {
-    const parsed = JSON.parse(payload) as { posts?: unknown; incomplete?: unknown };
+    const parsed = decodeStoredJson(payload) as {
+      posts?: unknown;
+      incomplete?: unknown;
+      span?: unknown;
+      oldest?: unknown;
+    };
     if (!Array.isArray(parsed.posts)) return null;
     const posts: XPostStat[] = [];
     for (const row of parsed.posts) {
@@ -80,10 +98,29 @@ function parseCache(payload: string): YearPostFetch | null {
         bookmarkCount: finiteOrNull(post.bookmarkCount),
       });
     }
-    return { posts, incomplete: parsed.incomplete === true };
+    const storedOldest =
+      typeof parsed.oldest === "string" && /^\d{4}-\d{2}-\d{2}$/.test(parsed.oldest) ? parsed.oldest : null;
+    const oldest = storedOldest ?? oldestCreatedDay(posts);
+    return {
+      posts,
+      incomplete: parsed.incomplete === true,
+      span: parsed.span === "lifetime" ? "lifetime" : "year",
+      oldest,
+    };
   } catch {
     return null;
   }
+}
+
+function oldestCreatedDay(posts: XPostStat[]): string | null {
+  let oldest: string | null = null;
+  for (const post of posts) {
+    if (!post.createdAt) continue;
+    const day = post.createdAt.slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) continue;
+    if (!oldest || day < oldest) oldest = day;
+  }
+  return oldest;
 }
 
 function finiteOrNull(value: unknown): number | null {

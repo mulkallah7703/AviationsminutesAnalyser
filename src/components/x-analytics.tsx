@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { usePathname, useSearchParams } from "next/navigation";
 import { ErrorNotice } from "@/components/error-notice";
-import { formatCount, formatUtcDay } from "@/lib/format";
+import { formatCount, formatUpdated, formatUtcDay } from "@/lib/format";
 import type { XChartDay, XPeriodSummary } from "@/lib/providers/x/analytics";
 import type { UserFacingError } from "@/lib/providers/types";
 import { ANALYTICS_PERIODS, type AnalyticsPeriod } from "@/lib/providers/youtube/analytics";
@@ -29,6 +29,8 @@ export function XAnalytics({
         </div>
         <PeriodSwitch period={period} />
       </div>
+      {summary?.coverage ? <p className="text-sm leading-7 text-muted-foreground">{summary.coverage.textAr}</p> : null}
+      {summary?.fetchedAt ? <p className="text-xs text-muted-foreground">آخر تحديث {formatUpdated(summary.fetchedAt)}</p> : null}
 
       {failure ? <ErrorNotice error={failure} /> : null}
 
@@ -49,12 +51,12 @@ export function XAnalytics({
             <FollowerChange summary={summary} />
             <Stat label="منشورات الفترة" value={formatCount(summary.totals.postCount)} note="نُشرت خلال الفترة المحددة" />
           </div>
-          {summary.incomplete ? (
+          {summary.incomplete && !summary.coverage ? (
             <p className="text-sm leading-7 text-muted-foreground">
               القائمة أطول من ألف منشور خلال السنة، فالمجاميع تغطي ما أمكن جلبه.
             </p>
           ) : null}
-          <DailyChart days={summary.days} />
+          <DailyChart days={summary.days} monthly={summary.granularity === "month"} />
         </>
       ) : null}
     </section>
@@ -92,6 +94,7 @@ function PeriodSwitch({ period }: { period: AnalyticsPeriod }) {
     <div className="flex rounded-xl bg-muted p-1">
       {ANALYTICS_PERIODS.map((item) => {
         const next = new URLSearchParams(params);
+        next.delete("fresh");
         next.set("period", item.id);
         const active = item.id === period;
         return (
@@ -109,7 +112,7 @@ function PeriodSwitch({ period }: { period: AnalyticsPeriod }) {
   );
 }
 
-function DailyChart({ days }: { days: XChartDay[] }) {
+function DailyChart({ days, monthly }: { days: XChartDay[]; monthly: boolean }) {
   if (days.length === 0) {
     return (
       <p className="rounded-2xl bg-card p-5 text-sm leading-7 text-muted-foreground ring-1 ring-foreground/10">
@@ -134,7 +137,7 @@ function DailyChart({ days }: { days: XChartDay[] }) {
   return (
     <div className="space-y-3 rounded-2xl bg-card p-4 shadow-sm ring-1 ring-foreground/10">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h3 className="text-sm font-medium">الظهور والإعجابات حسب يوم النشر</h3>
+        <h3 className="text-sm font-medium">{monthly ? "الظهور والإعجابات شهرياً" : "الظهور والإعجابات حسب يوم النشر"}</h3>
         <p className="flex gap-3 text-xs text-muted-foreground">
           <span className="inline-flex items-center gap-1">
             <span className="size-2 rounded-full bg-[#0f1419]" />

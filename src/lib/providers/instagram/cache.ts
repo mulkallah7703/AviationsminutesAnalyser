@@ -1,19 +1,28 @@
+import { decodeStoredJson, encodeStoredJson } from "@/lib/crypto/payload";
 import { getDb } from "@/lib/db";
+import { analyticsCacheTtlMs } from "@/lib/refresh/interval";
 import type { FollowerSnapshot } from "@/lib/providers/tiktok/analytics";
-
-export const INSTAGRAM_CACHE_TTL_MS = 15 * 60 * 1000;
 
 type CacheRow = { payload: string; fetched_at: number };
 type SnapshotRow = { day: string; followers: number };
 
 export function readInstagramCache<T>(userId: string, igUserId: string, kind: string, nowMs: number): T | null {
+  return readInstagramCacheEntry<T>(userId, igUserId, kind, nowMs)?.value ?? null;
+}
+
+export function readInstagramCacheEntry<T>(
+  userId: string,
+  igUserId: string,
+  kind: string,
+  nowMs: number,
+): { value: T; fetchedAt: number } | null {
   if (!userId || !igUserId) return null;
   const row = getDb()
     .prepare("SELECT payload, fetched_at FROM instagram_cache WHERE user_id = ? AND ig_user_id = ? AND kind = ?")
     .get(userId, igUserId, kind) as CacheRow | undefined;
-  if (!row || nowMs - row.fetched_at >= INSTAGRAM_CACHE_TTL_MS) return null;
+  if (!row || nowMs - row.fetched_at >= analyticsCacheTtlMs()) return null;
   try {
-    return JSON.parse(row.payload) as T;
+    return { value: decodeStoredJson(row.payload) as T, fetchedAt: row.fetched_at };
   } catch {
     return null;
   }
@@ -27,7 +36,7 @@ export function writeInstagramCache(userId: string, igUserId: string, kind: stri
        VALUES (?, ?, ?, ?, ?)
        ON CONFLICT(user_id, ig_user_id, kind) DO UPDATE SET payload = excluded.payload, fetched_at = excluded.fetched_at`,
     )
-    .run(userId, igUserId, kind, JSON.stringify(payload), nowMs);
+    .run(userId, igUserId, kind, encodeStoredJson(payload), nowMs);
 }
 
 export function clearInstagramCache(userId: string): void {

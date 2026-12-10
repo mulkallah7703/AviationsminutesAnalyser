@@ -1,8 +1,19 @@
 import { fetchTikTokVideoListPage, type TikTokVideo } from "@/lib/providers/tiktok/api";
-import { periodRange, type AnalyticsPeriod, type PeriodRange } from "@/lib/providers/youtube/analytics";
+import {
+  bucketByMonth,
+  chartGranularity,
+  fillMonths,
+  periodRange,
+  type AnalyticsPeriod,
+  type ChartGranularity,
+  type Coverage,
+  type PeriodRange,
+} from "@/lib/providers/youtube/analytics";
 
 export const TIKTOK_VIDEO_PAGE_SIZE = 20;
 export const TIKTOK_VIDEO_PAGE_CAP = 50;
+/** Safety stop for «منذ الإنشاء». TikTok has no account-creation field; the list is cursor-paginated. */
+export const TIKTOK_LIFETIME_PAGE_CAP = 100;
 
 export type TikTokVideoStat = {
   id: string;
@@ -45,11 +56,16 @@ export type TikTokPeriodSummary = {
   followers: FollowerReadout;
   currentFollowers: number | null;
   incomplete: boolean;
+  coverage: Coverage | null;
+  granularity: ChartGranularity;
+  fetchedAt: number | null;
 };
 
 export type YearVideoFetch = {
   videos: TikTokVideoStat[];
   incomplete: boolean;
+  span?: "year" | "lifetime";
+  oldest?: string | null;
 };
 
 export function utcDayStamp(date: Date): string {
@@ -123,17 +139,96 @@ export function buildTikTokPeriodSummary(input: {
   now: Date;
   currentFollowers: number | null;
   incomplete?: boolean;
+  oldest?: string | null;
+  fetchedAt?: number | null;
 }): TikTokPeriodSummary {
-  const range = periodRange(input.period, input.now);
+  const oldest = input.oldest ?? oldestVideoDay(input.videos);
+  const range =
+    input.period === "lifetime"
+      ? periodRange("lifetime", input.now, oldest)
+      : periodRange(input.period, input.now);
   const { totals, days } = aggregatePublishedVideos(input.videos, range);
+  const granularity = chartGranularity(input.period);
+  const chartDays =
+    granularity === "month"
+      ? fillMonths(bucketByMonth(days, ["views", "likes", "comments", "shares"]), range.startDate, range.endDate, (month) => ({
+          day: month,
+          views: 0,
+          likes: 0,
+          comments: 0,
+          shares: 0,
+        }))
+      : days;
+  const incomplete =
+    input.incomplete === true && (input.period === "lifetime" || !oldest || oldest > range.startDate);
   return {
     range,
     totals,
-    days,
+    days: chartDays,
     followers: followerReadout(input.snapshots, range),
     currentFollowers: input.currentFollowers,
-    incomplete: input.incomplete === true,
+    incomplete,
+    coverage:
+      input.period === "lifetime"
+        ? { earliest: oldest, textAr: tiktokLifetimeNote(oldest, input.incomplete === true) }
+        : null,
+    granularity,
+    fetchedAt: input.fetchedAt ?? null,
   };
+}
+
+function tiktokLifetimeNote(oldest: string | null, incomplete: boolean): string {
+  const parts = ["TikTok لا يعيد تاريخ إنشاء الحساب."];
+  if (oldest) parts.push(`الأرقام تجمع المقاطع التي أعادتها القائمة، وأقدم مقطع مغطى هو ${oldest}.`);
+  else parts.push("لا توجد مقاطع لمعرفة بداية التغطية.");
+  if (incomplete) parts.push(`توقف الجلب بعد ${TIKTOK_LIFETIME_PAGE_CAP} صفحة، وقد تكون هناك مقاطع أقدم.`);
+  return parts.join(" ");
+}
+
+export function oldestVideoDay(videos: TikTokVideoStat[]): string | null {
+  let oldest: string | null = null;
+  for (const video of videos) {
+    const day = publishDay(video.createTime);
+    if (!day) continue;
+    if (!oldest || day < oldest) oldest = day;
+  }
+  return oldest;
+}
+
+export async function collectVideoStats(input: {
+  accessToken: string;
+  cutoff: string | null;
+  pageCap: number;
+  span: "year" | "lifetime";
+  fetchImpl?: typeof fetch;
+}): Promise<YearVideoFetch> {
+  const videos: TikTokVideoStat[] = [];
+  const seen = new Set<string>();
+  let cursor: number | undefined;
+  for (let page = 0; page < input.pageCap; page += 1) {
+    const result = await fetchTikTokVideoListPage(input.accessToken, {
+      cursor,
+      maxCount: TIKTOK_VIDEO_PAGE_SIZE,
+      fetchImpl: input.fetchImpl,
+    });
+    let oldestOnPage: string | null = null;
+    for (const video of result.videos) {
+      if (seen.has(video.id)) continue;
+      seen.add(video.id);
+      const day = publishDay(video.createTime);
+      if (day && (oldestOnPage === null || day < oldestOnPage)) oldestOnPage = day;
+      if (!input.cutoff || !day || day >= input.cutoff) videos.push(toVideoStat(video));
+    }
+    const passedCutoff = input.cutoff !== null && oldestOnPage !== null && oldestOnPage < input.cutoff;
+    if (!result.hasMore || passedCutoff) {
+      return { videos, incomplete: false, span: input.span, oldest: oldestVideoDay(videos) };
+    }
+    if (result.cursor === null) {
+      return { videos, incomplete: true, span: input.span, oldest: oldestVideoDay(videos) };
+    }
+    cursor = result.cursor;
+  }
+  return { videos, incomplete: true, span: input.span, oldest: oldestVideoDay(videos) };
 }
 
 export async function collectYearVideoStats(input: {
@@ -141,35 +236,23 @@ export async function collectYearVideoStats(input: {
   fetchImpl?: typeof fetch;
   now?: Date;
 }): Promise<YearVideoFetch> {
-  const cutoff = periodRange("year", input.now ?? new Date()).startDate;
-  const videos: TikTokVideoStat[] = [];
-  const seen = new Set<string>();
-  let cursor: number | undefined;
-  for (let page = 0; page < TIKTOK_VIDEO_PAGE_CAP; page += 1) {
-    const result = await fetchTikTokVideoListPage(input.accessToken, {
-      cursor,
-      maxCount: TIKTOK_VIDEO_PAGE_SIZE,
-      fetchImpl: input.fetchImpl,
-    });
-    let oldest: string | null = null;
-    for (const video of result.videos) {
-      if (seen.has(video.id)) continue;
-      seen.add(video.id);
-      const day = publishDay(video.createTime);
-      if (day && (oldest === null || day < oldest)) oldest = day;
-      if (!day || day >= cutoff) videos.push(toVideoStat(video));
-    }
-    if (!result.hasMore || (oldest !== null && oldest < cutoff)) {
-      return { videos, incomplete: false };
-    }
-    if (result.cursor === null) return { videos, incomplete: true };
-    cursor = result.cursor;
-  }
-  return { videos, incomplete: true };
+  return collectVideoStats({
+    accessToken: input.accessToken,
+    cutoff: periodRange("year", input.now ?? new Date()).startDate,
+    pageCap: TIKTOK_VIDEO_PAGE_CAP,
+    span: "year",
+    fetchImpl: input.fetchImpl,
+  });
 }
 
-export function previewTikTokSeries(now: Date): { videos: TikTokVideoStat[]; snapshots: FollowerSnapshot[] } {
-  const year = periodRange("year", now);
+export function previewTikTokSeries(
+  now: Date,
+  period: AnalyticsPeriod = "year",
+): { videos: TikTokVideoStat[]; snapshots: FollowerSnapshot[] } {
+  const year =
+    period === "lifetime"
+      ? periodRange("lifetime", now, new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 36, now.getUTCDate())).toISOString().slice(0, 10))
+      : periodRange("year", now);
   const days = eachUtcDay(year);
   const current = 12840;
   const videos: TikTokVideoStat[] = [];
@@ -190,15 +273,22 @@ export function previewTikTokSeries(now: Date): { videos: TikTokVideoStat[]; sna
 }
 
 export function previewTikTokSummary(now: Date, period: AnalyticsPeriod): TikTokPeriodSummary {
-  const series = previewTikTokSeries(now);
+  const series = previewTikTokSeries(now, period);
   const current = series.snapshots[series.snapshots.length - 1]?.followers ?? null;
-  return buildTikTokPeriodSummary({
+  const summary = buildTikTokPeriodSummary({
     videos: series.videos,
     snapshots: series.snapshots,
     period,
     now,
     currentFollowers: current,
   });
+  if (period === "lifetime" && summary.coverage) {
+    summary.coverage = {
+      earliest: summary.range.startDate,
+      textAr: `معاينة فقط. أقدم تاريخ في العيّنة هو ${summary.range.startDate}. TikTok لا يعيد تاريخ إنشاء الحساب في الربط الحقيقي.`,
+    };
+  }
+  return summary;
 }
 
 function countOrZero(value: number | null): number {

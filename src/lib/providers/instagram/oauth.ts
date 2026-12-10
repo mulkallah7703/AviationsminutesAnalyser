@@ -189,6 +189,50 @@ export async function exchangeAuthorizationCode(input: {
   return toTokenSet(longRaw, { scope: short.permissions || INSTAGRAM_SCOPE, openId: short.userId }, now);
 }
 
+/** A unified token with a real expiry (not the non-expiring sentinel) can be extended with fb_exchange_token. */
+export function unifiedTokenShouldExtend(tokens: TokenSet, now: number): boolean {
+  if (!isUnifiedToken(tokens)) return false;
+  const remaining = tokens.expiresAt - now;
+  return remaining > 0 && remaining < 400 * 24 * 60 * 60 * 1000;
+}
+
+/**
+ * Extends a long-lived Facebook/Meta token. System-user tokens that never expire are left unchanged by the caller.
+ * A rejected exchange does not mean the current token was revoked.
+ */
+export async function extendUnifiedLongLivedToken(input: {
+  credentials: Record<string, string>;
+  tokens: TokenSet;
+  fetchImpl?: typeof fetch;
+  now?: number;
+}): Promise<TokenSet> {
+  const now = input.now ?? Date.now();
+  const { clientId, clientSecret } = readInstagramClient(input.credentials);
+  const url = new URL(FACEBOOK_TOKEN_URL);
+  url.searchParams.set("grant_type", "fb_exchange_token");
+  url.searchParams.set("client_id", clientId);
+  url.searchParams.set("client_secret", clientSecret);
+  url.searchParams.set("fb_exchange_token", input.tokens.accessToken);
+  const response = await (input.fetchImpl ?? fetch)(url.toString());
+  const raw = await readText(response);
+  if (!response.ok) throw oauthErrorFrom(response.status, raw);
+  let body: Record<string, unknown> | null = null;
+  try {
+    body = asObject(JSON.parse(raw));
+  } catch {
+    body = null;
+  }
+  const accessToken = typeof body?.access_token === "string" ? body.access_token : "";
+  if (!accessToken) throw new OAuthError("token_missing");
+  const expiresIn = typeof body?.expires_in === "number" && body.expires_in > 0 ? body.expires_in : null;
+  return {
+    ...input.tokens,
+    accessToken,
+    expiresAt: now + (expiresIn ? expiresIn * 1000 : NEVER_EXPIRES_MS),
+    tokenType: UNIFIED_TOKEN_TYPE,
+  };
+}
+
 export async function refreshAccessToken(input: {
   credentials: Record<string, string>;
   tokens: TokenSet;
