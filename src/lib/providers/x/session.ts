@@ -4,18 +4,23 @@ import type { AnalyticsPeriod } from "@/lib/providers/youtube/analytics";
 import { fetchXAccount, XApiError, type XAccount } from "@/lib/providers/x/api";
 import {
   buildXPeriodSummary,
-  collectYearPosts,
+  collectPosts,
   recentPosts,
   utcDayStamp,
+  X_TIMELINE_PAGE_CAP,
+  X_TWEET_PAGE_CAP,
+  yearStartTime,
   type XPeriodSummary,
+  type YearPostFetch,
 } from "@/lib/providers/x/analytics";
 import {
   listFollowerSnapshots,
-  readPostCache,
   readPostCacheAt,
+  readPostCacheEntry,
   recordFollowerSnapshot,
   writePostCache,
 } from "@/lib/providers/x/cache";
+import { isoToUtcDay } from "@/lib/providers/youtube/analytics";
 import { explainXError } from "@/lib/providers/x/errors";
 import { ensureFreshToken, OAuthError, refreshAccessToken } from "@/lib/providers/x/oauth";
 
@@ -43,6 +48,8 @@ export async function loadXPeriodSummary(options: {
   xUserId: string;
   followerCount: number | null;
   period: AnalyticsPeriod;
+  accountCreatedAt?: string | null;
+  bypassCache?: boolean;
   fetchImpl?: typeof fetch;
   now?: Date;
 }): Promise<{ status: "ok"; summary: XPeriodSummary } | { status: "error"; error: UserFacingError }> {
@@ -52,23 +59,19 @@ export async function loadXPeriodSummary(options: {
     if (options.xUserId && typeof options.followerCount === "number") {
       recordFollowerSnapshot(options.userId, options.xUserId, utcDayStamp(now), options.followerCount);
     }
-    const cached = readPostCache(options.userId, options.xUserId, now.getTime());
-    let fetched = cached;
+    const cached = options.bypassCache ? null : readPostCacheEntry(options.userId, options.xUserId, now.getTime());
+    const fresh = cached && cacheServes(cached.value, options.period) ? cached : null;
+    let fetched = fresh?.value ?? null;
     let rateLimited = false;
     if (!fetched) {
       try {
         const accessToken = await freshAccessToken({ userId: options.userId, fetchImpl, now: now.getTime() });
-        fetched = await collectYearPosts({
-          accessToken,
-          userId: options.xUserId,
-          fetchImpl,
-          now,
-        });
+        fetched = await collectForPeriod(accessToken, { ...options, fetchImpl }, now);
         writePostCache(options.userId, options.xUserId, fetched, now.getTime());
       } catch (error) {
         if (error instanceof XApiError && error.status === 429) {
           const stale = readPostCacheAt(options.userId, options.xUserId, now.getTime(), Number.MAX_SAFE_INTEGER);
-          if (stale) {
+          if (stale && cacheServes(stale, options.period)) {
             fetched = stale;
             rateLimited = true;
           } else {
@@ -77,7 +80,7 @@ export async function loadXPeriodSummary(options: {
         } else if (error instanceof XApiError && error.status === 401) {
           const retried = await refreshAfterUnauthorized({ userId: options.userId, fetchImpl, now: now.getTime() });
           if (!retried) throw error;
-          fetched = await collectYearPosts({ accessToken: retried, userId: options.xUserId, fetchImpl, now });
+          fetched = await collectForPeriod(retried, { ...options, fetchImpl }, now);
           writePostCache(options.userId, options.xUserId, fetched, now.getTime());
         } else {
           throw error;
@@ -94,12 +97,37 @@ export async function loadXPeriodSummary(options: {
         now,
         currentFollowers: options.followerCount,
         incomplete: fetched.incomplete,
+        oldest: fetched.oldest,
+        accountCreatedAt: options.accountCreatedAt,
         rateLimited,
+        fetchedAt: fresh?.fetchedAt ?? now.getTime(),
       }),
     };
   } catch (error) {
     return { status: "error", error: explainXError(error) };
   }
+}
+
+function cacheServes(cached: YearPostFetch, period: AnalyticsPeriod): boolean {
+  if (period === "lifetime") return cached.span === "lifetime";
+  return true;
+}
+
+function collectForPeriod(
+  accessToken: string,
+  options: { xUserId: string; period: AnalyticsPeriod; accountCreatedAt?: string | null; fetchImpl: typeof fetch },
+  now: Date,
+) {
+  const lifetime = options.period === "lifetime";
+  const created = isoToUtcDay(options.accountCreatedAt);
+  return collectPosts({
+    accessToken,
+    userId: options.xUserId,
+    startTime: lifetime ? (created ? `${created}T00:00:00.000Z` : undefined) : yearStartTime(now),
+    pageCap: lifetime ? X_TIMELINE_PAGE_CAP : X_TWEET_PAGE_CAP,
+    span: lifetime ? "lifetime" : "year",
+    fetchImpl: options.fetchImpl,
+  });
 }
 
 export function postsForAccount(summary: XPeriodSummary): XAccount["tweets"] {

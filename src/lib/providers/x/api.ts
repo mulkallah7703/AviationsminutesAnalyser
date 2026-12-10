@@ -36,6 +36,8 @@ export type XAccount = {
   followersCount: number | null;
   followingCount: number | null;
   tweetCount: number | null;
+  /** User `created_at` when X returns it. */
+  createdAt: string | null;
   tweets: XPost[];
 };
 
@@ -44,7 +46,7 @@ export type XTweetPage = {
   nextToken: string | null;
 };
 
-const USER_FIELDS = "id,name,username,profile_image_url,description,verified,public_metrics";
+const USER_FIELDS = "id,name,username,profile_image_url,description,verified,public_metrics,created_at";
 const TWEET_FIELDS = "created_at,public_metrics,text";
 
 export async function fetchXAccount(accessToken: string, fetchImpl: typeof fetch = fetch): Promise<XAccount> {
@@ -67,6 +69,7 @@ export async function fetchXAccount(accessToken: string, fetchImpl: typeof fetch
     followersCount: count(metrics?.followers_count),
     followingCount: count(metrics?.following_count),
     tweetCount: count(metrics?.tweet_count),
+    createdAt: text(user.created_at) || null,
     tweets: [],
   };
 }

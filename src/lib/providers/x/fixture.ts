@@ -10,6 +10,7 @@ export const xPreviewAccount: XAccount = {
   followersCount: 4820,
   followingCount: 140,
   tweetCount: 86,
+  createdAt: "2024-03-01T00:00:00.000Z",
   tweets: [
     {
       id: "preview-post-1",

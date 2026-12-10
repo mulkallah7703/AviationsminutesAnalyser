@@ -1,12 +1,16 @@
 import { readCredentials, readTokens, saveTokens } from "@/lib/store";
 import type { TokenSet, UserFacingError } from "@/lib/providers/types";
 import { periodRange, type AnalyticsPeriod } from "@/lib/providers/youtube/analytics";
+import { analyticsCacheTtlMs } from "@/lib/refresh/interval";
 import { fetchInstagramAccount, InstagramApiError, type GraphContext, type InstagramAccount } from "@/lib/providers/instagram/api";
 import {
   buildInstagramPeriodSummary,
   classifyInsightError,
-  collectYearMedia,
+  collectMedia,
   fetchAccountInsights,
+  instagramInsightsStart,
+  MEDIA_LIFETIME_PAGE_CAP,
+  MEDIA_PAGE_CAP,
   utcDay,
   type AccountInsightsFetch,
   type InsightIssue,
@@ -15,7 +19,7 @@ import {
 } from "@/lib/providers/instagram/analytics";
 import {
   listInstagramFollowers,
-  readInstagramCache,
+  readInstagramCacheEntry,
   recordInstagramFollowers,
   writeInstagramCache,
 } from "@/lib/providers/instagram/cache";
@@ -76,6 +80,7 @@ export async function loadInstagramPeriodSummary(options: {
   userId: string;
   account: InstagramAccount;
   period: AnalyticsPeriod;
+  bypassCache?: boolean;
   fetchImpl?: typeof fetch;
   now?: Date;
 }): Promise<{ status: "ok"; summary: InstagramPeriodSummary } | { status: "error"; error: UserFacingError }> {
@@ -89,28 +94,50 @@ export async function loadInstagramPeriodSummary(options: {
     const { tokens, ctx } = await freshContext({ userId: options.userId, fetchImpl, now: now.getTime() });
     const scopeKnown = Boolean(tokens.scope);
     const insightsGranted = !scopeKnown || hasInsightsScope(tokens.scope);
+    const lifetime = options.period === "lifetime";
+    const mediaKind = lifetime ? "media:lifetime" : "media";
 
-    let media = readInstagramCache<MediaFetch>(options.userId, igUserId, "media", now.getTime());
+    let mediaFetchedAt = now.getTime();
+    const mediaEntry = readInstagramCacheEntry<MediaFetch>(options.userId, igUserId, mediaKind, now.getTime());
+    const mediaAge = mediaEntry ? now.getTime() - mediaEntry.fetchedAt : Number.POSITIVE_INFINITY;
+    const mediaFresh = mediaAge < (options.bypassCache ? 2 * 60 * 1000 : analyticsCacheTtlMs());
+    let media = mediaEntry && mediaFresh && cacheMediaServes(mediaEntry.value, options.period) ? mediaEntry.value : null;
+    if (mediaEntry && media) mediaFetchedAt = mediaEntry.fetchedAt;
     if (!media) {
-      media = await collectYearMedia({ ctx, now, fetchImpl });
-      writeInstagramCache(options.userId, igUserId, "media", media, now.getTime());
+      media = await collectMedia({
+        ctx,
+        cutoff: lifetime ? null : periodRange("year", now).startDate,
+        pageCap: lifetime ? MEDIA_LIFETIME_PAGE_CAP : MEDIA_PAGE_CAP,
+        span: lifetime ? "lifetime" : "year",
+        fetchImpl,
+      });
+      writeInstagramCache(options.userId, igUserId, mediaKind, media, now.getTime());
+      mediaFetchedAt = now.getTime();
     }
 
     let account: AccountInsightsFetch | null = null;
     let accountIssue: InsightIssue | null = insightsGranted ? null : "permission";
+    let accountFetchedAt: number | null = null;
     if (insightsGranted) {
       const kind = `account:${options.period}`;
-      account = readInstagramCache<AccountInsightsFetch>(options.userId, igUserId, kind, now.getTime());
+      const accountEntry = options.bypassCache
+        ? null
+        : readInstagramCacheEntry<AccountInsightsFetch>(options.userId, igUserId, kind, now.getTime());
+      account = accountEntry?.value ?? null;
+      accountFetchedAt = accountEntry?.fetchedAt ?? null;
       if (!account) {
         try {
           account = await fetchAccountInsights({
             ctx,
             igUserId,
-            range: periodRange(options.period, now),
+            range: lifetime
+              ? { startDate: instagramInsightsStart(now), endDate: utcDay(now) }
+              : periodRange(options.period, now),
             now,
             fetchImpl,
           });
           writeInstagramCache(options.userId, igUserId, kind, account, now.getTime());
+          accountFetchedAt = now.getTime();
         } catch (error) {
           if (error instanceof InstagramApiError && error.rateLimited) {
             accountIssue = classifyInsightError(error);
@@ -121,6 +148,7 @@ export async function loadInstagramPeriodSummary(options: {
       }
     }
 
+    const fetchedAt = accountFetchedAt === null ? mediaFetchedAt : Math.min(mediaFetchedAt, accountFetchedAt);
     return {
       status: "ok",
       summary: buildInstagramPeriodSummary({
@@ -131,9 +159,15 @@ export async function loadInstagramPeriodSummary(options: {
         media,
         currentFollowers: options.account.followersCount,
         snapshots: listInstagramFollowers(options.userId, igUserId),
+        fetchedAt,
       }),
     };
   } catch (error) {
     return { status: "error", error: explainInstagramError(error) };
   }
+}
+
+function cacheMediaServes(media: MediaFetch, period: AnalyticsPeriod): boolean {
+  if (period === "lifetime") return media.span === "lifetime";
+  return media.span !== "lifetime";
 }

@@ -10,6 +10,7 @@ export const youtubePreviewAccount: YouTubeAccount = {
   hiddenSubscriberCount: false,
   viewCount: 5420911,
   videoCount: 86,
+  publishedAt: new Date(Date.now() - 900 * day).toISOString(),
   videos: [
     {
       id: "previewlight1",

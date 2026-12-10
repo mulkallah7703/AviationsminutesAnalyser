@@ -11,15 +11,17 @@ import { OAuthError, resolveTikTokRedirectUri } from "@/lib/providers/tiktok/oau
 import { loadTikTokAccount, loadTikTokPeriodSummary } from "@/lib/providers/tiktok/session";
 import type { UserFacingError } from "@/lib/providers/types";
 import { parseAnalyticsPeriod } from "@/lib/providers/youtube/analytics";
+import { freshRequested } from "@/lib/refresh/interval";
 
 export async function TikTokScreen({
   searchParams,
 }: {
-  searchParams: Promise<{ error?: string; connected?: string; preview?: string; period?: string }>;
+  searchParams: Promise<{ error?: string; connected?: string; preview?: string; period?: string; fresh?: string }>;
 }) {
   const query = await searchParams;
   const preview = query.preview === "mock" && process.env.NODE_ENV !== "production";
   const period = parseAnalyticsPeriod(query.period);
+  const bypassCache = freshRequested(query.fresh);
   const headerList = await headers();
   const host = headerList.get("x-forwarded-host") ?? headerList.get("host") ?? "localhost:5050";
   const proto = (headerList.get("x-forwarded-proto") ?? "http").split(",")[0]?.trim() || "http";
@@ -59,6 +61,7 @@ export async function TikTokScreen({
         openId: account.openId,
         followerCount: account.followerCount,
         period,
+        bypassCache,
       });
       if (analytics.status === "ok") analyticsSummary = analytics.summary;
       else analyticsFailure = analytics.error;

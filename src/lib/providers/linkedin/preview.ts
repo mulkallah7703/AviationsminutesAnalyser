@@ -1,5 +1,12 @@
-import type { AnalyticsPeriod } from "@/lib/providers/youtube/analytics";
-import { periodRange, type PeriodRange } from "@/lib/providers/youtube/analytics";
+import {
+  bucketByMonth,
+  chartGranularity,
+  periodRange,
+  type AnalyticsPeriod,
+  type ChartGranularity,
+  type Coverage,
+  type PeriodRange,
+} from "@/lib/providers/youtube/analytics";
 
 export type LinkedInPreviewPost = {
   id: string;
@@ -27,13 +34,22 @@ export type LinkedInPreviewSummary = {
   };
   days: LinkedInPreviewDay[];
   posts: LinkedInPreviewPost[];
+  coverage: Coverage | null;
+  granularity: ChartGranularity;
 };
 
 const TEXTS = ["ملاحظة عن العمل هذا الأسبوع.", "مشاركة قصيرة مع الزملاء.", "رابط لمقالة مفيدة."];
 
 /** Sample series for `/linkedin?preview=mock` only. A standard app cannot read these metrics. */
 export function previewLinkedInSummary(now: Date, period: AnalyticsPeriod): LinkedInPreviewSummary {
-  const year = periodRange("year", now);
+  const year =
+    period === "lifetime"
+      ? periodRange(
+          "lifetime",
+          now,
+          new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 36, now.getUTCDate())).toISOString().slice(0, 10),
+        )
+      : periodRange("year", now);
   const posts = eachUtcDay(year).flatMap((day, index) => {
     if (index % 11 !== 0) return [];
     return [
@@ -48,7 +64,21 @@ export function previewLinkedInSummary(now: Date, period: AnalyticsPeriod): Link
       },
     ];
   });
-  return summarizePreview(posts, periodRange(period, now));
+  const range = period === "lifetime" ? year : periodRange(period, now);
+  const summary = summarizePreview(posts, range);
+  const granularity = chartGranularity(period);
+  return {
+    ...summary,
+    days: granularity === "month" ? bucketByMonth(summary.days, ["impressions", "reactions"]) : summary.days,
+    coverage:
+      period === "lifetime"
+        ? {
+            earliest: range.startDate,
+            textAr: `معاينة فقط. أقدم تاريخ في العيّنة هو ${range.startDate}. Sign in with LinkedIn لا يعيد تاريخ إنشاء الحساب ولا إحصاءات المنشورات.`,
+          }
+        : null,
+    granularity,
+  };
 }
 
 export function summarizePreview(posts: LinkedInPreviewPost[], range: PeriodRange): LinkedInPreviewSummary {
@@ -73,6 +103,8 @@ export function summarizePreview(posts: LinkedInPreviewPost[], range: PeriodRang
     totals,
     days: [...byDay.values()].sort((a, b) => a.day.localeCompare(b.day)),
     posts: [...included].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 8),
+    coverage: null,
+    granularity: "day",
   };
 }
 

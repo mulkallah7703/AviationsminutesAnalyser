@@ -8,7 +8,7 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { YouTubeAnalytics } from "@/components/youtube-analytics";
 import { formatCount, formatPublished } from "@/lib/format";
 import type { ProviderMeta, UserFacingError } from "@/lib/providers/types";
-import type { AnalyticsDay, AnalyticsPeriod, AnalyticsSummary } from "@/lib/providers/youtube/analytics";
+import type { AnalyticsDay, AnalyticsPeriod, AnalyticsSummary, ChartGranularity, Coverage } from "@/lib/providers/youtube/analytics";
 import type { YouTubeAccount } from "@/lib/providers/youtube/api";
 
 const thumbTones = ["#8c3a2f", "#3f5c4b", "#3d4d6b"];
@@ -26,6 +26,9 @@ export function YouTubeView({
   analyticsDays,
   needsAnalyticsScope,
   analyticsFailure,
+  analyticsCoverage,
+  analyticsGranularity,
+  analyticsFetchedAt,
 }: {
   meta: ProviderMeta;
   account: YouTubeAccount | null;
@@ -39,6 +42,9 @@ export function YouTubeView({
   analyticsDays: AnalyticsDay[];
   needsAnalyticsScope: boolean;
   analyticsFailure: UserFacingError | null;
+  analyticsCoverage: Coverage | null;
+  analyticsGranularity: ChartGranularity;
+  analyticsFetchedAt: number | null;
 }) {
   const target = {
     id: meta.id,
@@ -142,6 +148,9 @@ export function YouTubeView({
             hiddenSubscribers={account.hiddenSubscriberCount}
             needsScope={needsAnalyticsScope}
             failure={analyticsFailure}
+            coverage={analyticsCoverage}
+            granularity={analyticsGranularity}
+            fetchedAt={analyticsFetchedAt}
           />
 
           <section className="space-y-3">

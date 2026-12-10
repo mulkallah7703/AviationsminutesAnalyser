@@ -87,6 +87,13 @@ CREATE TABLE IF NOT EXISTS instagram_follower_snapshots (
   followers INTEGER NOT NULL,
   PRIMARY KEY (user_id, ig_user_id, day)
 );
+CREATE TABLE IF NOT EXISTS youtube_analytics_cache (
+  user_id TEXT NOT NULL,
+  period TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  fetched_at INTEGER NOT NULL,
+  PRIMARY KEY (user_id, period)
+);
 `;
 
 export function getDb(): DatabaseSync {

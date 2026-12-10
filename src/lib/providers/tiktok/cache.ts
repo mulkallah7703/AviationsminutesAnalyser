@@ -1,19 +1,29 @@
+import { decodeStoredJson, encodeStoredJson } from "@/lib/crypto/payload";
 import { getDb } from "@/lib/db";
+import { analyticsCacheTtlMs } from "@/lib/refresh/interval";
 import type { FollowerSnapshot, TikTokVideoStat, YearVideoFetch } from "@/lib/providers/tiktok/analytics";
-
-export const TIKTOK_VIDEO_CACHE_TTL_MS = 15 * 60 * 1000;
 
 type CacheRow = { payload: string; fetched_at: number };
 type SnapshotRow = { day: string; followers: number };
 
 export function readVideoCache(userId: string, openId: string, nowMs: number): YearVideoFetch | null {
+  return readVideoCacheEntry(userId, openId, nowMs)?.value ?? null;
+}
+
+export function readVideoCacheEntry(
+  userId: string,
+  openId: string,
+  nowMs: number,
+): { value: YearVideoFetch; fetchedAt: number } | null {
   if (!userId || !openId) return null;
   const row = getDb()
     .prepare("SELECT payload, fetched_at FROM tiktok_video_cache WHERE user_id = ? AND open_id = ?")
     .get(userId, openId) as CacheRow | undefined;
   if (!row) return null;
-  if (nowMs - row.fetched_at >= TIKTOK_VIDEO_CACHE_TTL_MS) return null;
-  return parseCache(row.payload);
+  if (nowMs - row.fetched_at >= analyticsCacheTtlMs()) return null;
+  const value = parseCache(row.payload);
+  if (!value) return null;
+  return { value, fetchedAt: row.fetched_at };
 }
 
 export function writeVideoCache(userId: string, openId: string, fetchResult: YearVideoFetch, nowMs: number): void {
@@ -24,7 +34,7 @@ export function writeVideoCache(userId: string, openId: string, fetchResult: Yea
        VALUES (?, ?, ?, ?)
        ON CONFLICT(user_id, open_id) DO UPDATE SET payload = excluded.payload, fetched_at = excluded.fetched_at`,
     )
-    .run(userId, openId, JSON.stringify(fetchResult), nowMs);
+    .run(userId, openId, encodeStoredJson(fetchResult), nowMs);
 }
 
 export function recordFollowerSnapshot(userId: string, openId: string, day: string, followers: number): void {
@@ -51,7 +61,7 @@ export function listFollowerSnapshots(userId: string, openId: string): FollowerS
 
 function parseCache(payload: string): YearVideoFetch | null {
   try {
-    const parsed = JSON.parse(payload) as { videos?: unknown; incomplete?: unknown };
+    const parsed = decodeStoredJson(payload) as { videos?: unknown; incomplete?: unknown; span?: unknown; oldest?: unknown };
     if (!Array.isArray(parsed.videos)) return null;
     const videos: TikTokVideoStat[] = [];
     for (const row of parsed.videos) {
@@ -67,10 +77,30 @@ function parseCache(payload: string): YearVideoFetch | null {
         shareCount: finiteOrNull(video.shareCount),
       });
     }
-    return { videos, incomplete: parsed.incomplete === true };
+    const oldest =
+      typeof parsed.oldest === "string" && /^\d{4}-\d{2}-\d{2}$/.test(parsed.oldest)
+        ? parsed.oldest
+        : oldestVideoDay(videos);
+    return {
+      videos,
+      incomplete: parsed.incomplete === true,
+      span: parsed.span === "lifetime" ? "lifetime" : "year",
+      oldest,
+    };
   } catch {
     return null;
   }
+}
+
+function oldestVideoDay(videos: TikTokVideoStat[]): string | null {
+  let oldest: string | null = null;
+  for (const video of videos) {
+    if (!video.createTime) continue;
+    const day = video.createTime.slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) continue;
+    if (!oldest || day < oldest) oldest = day;
+  }
+  return oldest;
 }
 
 function finiteOrNull(value: unknown): number | null {
