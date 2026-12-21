@@ -16,11 +16,38 @@ export function readInstagramCacheEntry<T>(
   kind: string,
   nowMs: number,
 ): { value: T; fetchedAt: number } | null {
+  return readInstagramCacheRow<T>(userId, igUserId, kind, nowMs, analyticsCacheTtlMs());
+}
+
+/** Last saved Instagram cache row, including one older than the refresh interval. */
+export function readSavedInstagramCacheEntry<T>(
+  userId: string,
+  igUserId: string,
+  kind: string,
+): { value: T; fetchedAt: number } | null {
+  return readInstagramCacheRow<T>(userId, igUserId, kind, 0, Number.POSITIVE_INFINITY);
+}
+
+export function latestInstagramUserId(userId: string): string | null {
+  if (!userId) return null;
+  const row = getDb()
+    .prepare("SELECT ig_user_id FROM instagram_cache WHERE user_id = ? ORDER BY fetched_at DESC LIMIT 1")
+    .get(userId) as { ig_user_id: string } | undefined;
+  return row?.ig_user_id || null;
+}
+
+function readInstagramCacheRow<T>(
+  userId: string,
+  igUserId: string,
+  kind: string,
+  nowMs: number,
+  maxAgeMs: number,
+): { value: T; fetchedAt: number } | null {
   if (!userId || !igUserId) return null;
   const row = getDb()
     .prepare("SELECT payload, fetched_at FROM instagram_cache WHERE user_id = ? AND ig_user_id = ? AND kind = ?")
     .get(userId, igUserId, kind) as CacheRow | undefined;
-  if (!row || nowMs - row.fetched_at >= analyticsCacheTtlMs()) return null;
+  if (!row || nowMs - row.fetched_at >= maxAgeMs) return null;
   try {
     return { value: decodeStoredJson(row.payload) as T, fetchedAt: row.fetched_at };
   } catch {

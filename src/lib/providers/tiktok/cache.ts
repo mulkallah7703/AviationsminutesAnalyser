@@ -15,12 +15,37 @@ export function readVideoCacheEntry(
   openId: string,
   nowMs: number,
 ): { value: YearVideoFetch; fetchedAt: number } | null {
+  return readVideoCacheRow(userId, openId, nowMs, analyticsCacheTtlMs());
+}
+
+/** Last saved video list, including one older than the refresh interval. */
+export function readSavedVideoCacheEntry(
+  userId: string,
+  openId: string,
+): { value: YearVideoFetch; fetchedAt: number } | null {
+  return readVideoCacheRow(userId, openId, 0, Number.POSITIVE_INFINITY);
+}
+
+export function latestTikTokOpenId(userId: string): string | null {
+  if (!userId) return null;
+  const row = getDb()
+    .prepare("SELECT open_id FROM tiktok_video_cache WHERE user_id = ? ORDER BY fetched_at DESC LIMIT 1")
+    .get(userId) as { open_id: string } | undefined;
+  return row?.open_id || null;
+}
+
+function readVideoCacheRow(
+  userId: string,
+  openId: string,
+  nowMs: number,
+  maxAgeMs: number,
+): { value: YearVideoFetch; fetchedAt: number } | null {
   if (!userId || !openId) return null;
   const row = getDb()
     .prepare("SELECT payload, fetched_at FROM tiktok_video_cache WHERE user_id = ? AND open_id = ?")
     .get(userId, openId) as CacheRow | undefined;
   if (!row) return null;
-  if (nowMs - row.fetched_at >= analyticsCacheTtlMs()) return null;
+  if (nowMs - row.fetched_at >= maxAgeMs) return null;
   const value = parseCache(row.payload);
   if (!value) return null;
   return { value, fetchedAt: row.fetched_at };

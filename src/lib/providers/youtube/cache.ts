@@ -24,11 +24,28 @@ export function readYouTubeAnalyticsCache(
   period: string,
   nowMs: number,
 ): { value: YouTubeAnalyticsCache; fetchedAt: number } | null {
+  return readYouTubeAnalyticsCacheRow(userId, period, nowMs, analyticsCacheTtlMs());
+}
+
+/** Last saved report, including one older than the refresh interval. */
+export function readSavedYouTubeAnalyticsCache(
+  userId: string,
+  period: string,
+): { value: YouTubeAnalyticsCache; fetchedAt: number } | null {
+  return readYouTubeAnalyticsCacheRow(userId, period, 0, Number.POSITIVE_INFINITY);
+}
+
+function readYouTubeAnalyticsCacheRow(
+  userId: string,
+  period: string,
+  nowMs: number,
+  maxAgeMs: number,
+): { value: YouTubeAnalyticsCache; fetchedAt: number } | null {
   if (!userId || !period) return null;
   const row = getDb()
     .prepare("SELECT payload, fetched_at FROM youtube_analytics_cache WHERE user_id = ? AND period = ?")
     .get(userId, period) as CacheRow | undefined;
-  if (!row || nowMs - row.fetched_at >= analyticsCacheTtlMs()) return null;
+  if (!row || nowMs - row.fetched_at >= maxAgeMs) return null;
   const value = parseCache(row.payload);
   if (!value) return null;
   return { value, fetchedAt: row.fetched_at };
