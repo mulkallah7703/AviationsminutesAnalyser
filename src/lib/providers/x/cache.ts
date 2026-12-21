@@ -24,6 +24,28 @@ export function readPostCacheEntry(
   return { value, fetchedAt: row?.fetched_at ?? nowMs };
 }
 
+/** Last saved post list, including one older than the refresh interval. */
+export function readSavedPostCacheEntry(
+  userId: string,
+  xUserId: string,
+): { value: YearPostFetch; fetchedAt: number } | null {
+  const value = readPostCacheAt(userId, xUserId, 0, Number.POSITIVE_INFINITY);
+  if (!value) return null;
+  const row = getDb()
+    .prepare("SELECT fetched_at FROM x_post_cache WHERE user_id = ? AND x_user_id = ?")
+    .get(userId, xUserId) as { fetched_at: number } | undefined;
+  if (!row) return null;
+  return { value, fetchedAt: row.fetched_at };
+}
+
+export function latestXUserId(userId: string): string | null {
+  if (!userId) return null;
+  const row = getDb()
+    .prepare("SELECT x_user_id FROM x_post_cache WHERE user_id = ? ORDER BY fetched_at DESC LIMIT 1")
+    .get(userId) as { x_user_id: string } | undefined;
+  return row?.x_user_id || null;
+}
+
 export function readPostCacheAt(
   userId: string,
   xUserId: string,
