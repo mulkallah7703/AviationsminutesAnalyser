@@ -222,7 +222,10 @@ export async function fetchYouTubeAnalytics(input: {
     throw new YouTubeApiError(0, "channel_created_unknown", "Channel snippet.publishedAt is missing");
   }
   const range = periodRange(input.period, now, publishedDay);
-  const response = await (input.fetchImpl ?? fetch)(analyticsReportUrl(range, granularity), {
+  // Chart granularity stays monthly for lifetime, but Analytics API v2 rejects
+  // dimensions=month unless startDate and endDate are both the first of a month.
+  // Query daily rows for the real channel range, then bucket locally.
+  const response = await (input.fetchImpl ?? fetch)(analyticsReportUrl(range, "day"), {
     headers: { Authorization: `Bearer ${input.accessToken}`, Accept: "application/json" },
   });
   const payload = (await response.json().catch(() => null)) as unknown;
@@ -237,7 +240,18 @@ export async function fetchYouTubeAnalytics(input: {
       message || `HTTP ${response.status}`,
     );
   }
-  const days = parseAnalyticsReport(payload);
+  const reportDays = parseAnalyticsReport(payload);
+  const days =
+    granularity === "month"
+      ? bucketByMonth(reportDays, [
+          "views",
+          "likes",
+          "comments",
+          "shares",
+          "subscribersGained",
+          "subscribersLost",
+        ])
+      : reportDays;
   const summary = summarizeDays(days, range);
   const earliest = days[0]?.day ?? null;
   const coverage =

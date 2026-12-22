@@ -35,20 +35,20 @@ describe("all-time period", () => {
     expect(isoToUtcDay("2019-11-03T23:30:00.000Z")).toBe("2019-11-03");
   });
 
-  it("asks YouTube Analytics for monthly rows from the channel creation day", () => {
+  it("asks YouTube Analytics for daily rows from the channel creation day", () => {
     const range = periodRange("lifetime", now, "2012-01-20");
-    const url = new URL(analyticsReportUrl(range, "month"));
+    const url = new URL(analyticsReportUrl(range, "day"));
     expect(url.searchParams.get("startDate")).toBe("2012-01-20");
     expect(url.searchParams.get("endDate")).toBe("2026-06-15");
-    expect(url.searchParams.get("dimensions")).toBe("month");
+    expect(url.searchParams.get("dimensions")).toBe("day");
     const days = parseAnalyticsReport({
-      columnHeaders: [{ name: "month" }, { name: "views" }, { name: "likes" }],
+      columnHeaders: [{ name: "day" }, { name: "views" }, { name: "likes" }],
       rows: [
-        ["2012-02", 10, 1],
-        ["2012-01", 4, 0],
+        ["2012-02-01", 10, 1],
+        ["2012-01-20", 4, 0],
       ],
     });
-    expect(days.map((day) => day.day)).toEqual(["2012-01", "2012-02"]);
+    expect(days.map((day) => day.day)).toEqual(["2012-01-20", "2012-02-01"]);
     expect(summarizeDays(days, range).views).toBe(14);
   });
 
